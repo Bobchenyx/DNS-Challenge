@@ -21,8 +21,13 @@ INPUT_LENGTH = 9.01
 
 class ComputeScore:
     def __init__(self, primary_model_path, p808_model_path) -> None:
-        self.onnx_sess = ort.InferenceSession(primary_model_path)
-        self.p808_onnx_sess = ort.InferenceSession(p808_model_path)
+        # providers = ['TensorrtExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider']
+        providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
+
+        # self.onnx_sess = ort.InferenceSession(primary_model_path)
+        # self.p808_onnx_sess = ort.InferenceSession(p808_model_path)
+        self.onnx_sess = ort.InferenceSession(primary_model_path, providers=providers)
+        self.p808_onnx_sess = ort.InferenceSession(p808_model_path, providers=providers)
         
     def audio_melspec(self, audio, n_mels=120, frame_size=320, hop_length=160, sr=16000, to_db=True):
         mel_spec = librosa.feature.melspectrogram(y=audio, sr=sr, n_fft=frame_size+1, hop_length=hop_length, n_mels=n_mels)
@@ -47,10 +52,17 @@ class ComputeScore:
         return sig_poly, bak_poly, ovr_poly
 
     def __call__(self, fpath, sampling_rate, is_personalized_MOS):
-        aud, input_fs = sf.read(fpath)
+        # aud, input_fs = sf.read(fpath)
+        ext = os.path.splitext(fpath)[1].lower()
+        if ext == '.mp3':
+            aud, input_fs = librosa.load(fpath, sr=None, mono=True)
+        else:
+            aud, input_fs = sf.read(fpath)
+
         fs = sampling_rate
         if input_fs != fs:
-            audio = librosa.resample(aud, input_fs, fs)
+            # audio = librosa.resample(aud, input_fs, fs)
+            audio = librosa.resample(y=aud, orig_sr=input_fs, target_sr=fs)
         else:
             audio = aud
         actual_audio_len = len(audio)
@@ -100,7 +112,7 @@ class ComputeScore:
         return clip_dict
 
 def main(args):
-    models = glob.glob(os.path.join(args.testset_dir, "*"))
+    # models = glob.glob(os.path.join(args.testset_dir, "*"))
     audio_clips_list = []
     p808_model_path = os.path.join('DNSMOS', 'model_v8.onnx')
 
@@ -113,20 +125,37 @@ def main(args):
 
     rows = []
     clips = []
-    clips = glob.glob(os.path.join(args.testset_dir, "*.wav"))
+
+    # file_extension = f"*.{args.file_format}"
+    # clips = glob.glob(os.path.join(args.testset_dir, "*.wav"))
+    # clips = glob.glob(os.path.join(args.testset_dir, file_extension))
+
+    # os.walk
+    file_extension = f".{args.file_format}"
+    for root, _, files in os.walk(args.testset_dir):
+        for file in files:
+            # print(file, file_extension)
+            if file.lower().endswith(file_extension):
+                clips.append(os.path.join(root, file))
+
+    print(f"Found {len(clips)} audio files for processing.")
+
     is_personalized_eval = args.personalized_MOS
     desired_fs = SAMPLING_RATE
-    for m in tqdm(models):
-        max_recursion_depth = 10
-        audio_path = os.path.join(args.testset_dir, m)
-        audio_clips_list = glob.glob(os.path.join(audio_path, "*.wav"))
-        while len(audio_clips_list) == 0 and max_recursion_depth > 0:
-            audio_path = os.path.join(audio_path, "**")
-            audio_clips_list = glob.glob(os.path.join(audio_path, "*.wav"))
-            max_recursion_depth -= 1
-        clips.extend(audio_clips_list)
 
-    with concurrent.futures.ThreadPoolExecutor() as executor:
+    # for m in tqdm(models):
+    #     max_recursion_depth = 10
+    #     audio_path = os.path.join(args.testset_dir, m)
+    #     # audio_clips_list = glob.glob(os.path.join(audio_path, "*.wav"))
+    #     audio_clips_list = glob.glob(os.path.join(audio_path, file_extension))
+    #     while len(audio_clips_list) == 0 and max_recursion_depth > 0:
+    #         audio_path = os.path.join(audio_path, "**")
+    #         # audio_clips_list = glob.glob(os.path.join(audio_path, "*.wav"))
+    #         audio_clips_list = glob.glob(os.path.join(audio_path, file_extension)) 
+    #         max_recursion_depth -= 1
+    #     clips.extend(audio_clips_list)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
         future_to_url = {executor.submit(compute_score, clip, desired_fs, is_personalized_eval): clip for clip in clips}
         for future in tqdm(concurrent.futures.as_completed(future_to_url)):
             clip = future_to_url[future]
@@ -135,13 +164,23 @@ def main(args):
             except Exception as exc:
                 print('%r generated an exception: %s' % (clip, exc))
             else:
-                rows.append(data)            
+                # rows.append(data)
+                if args.csv_path:
+                    csv_path = args.csv_path
+                    write_header = not os.path.exists(csv_path)  
+                    df = pd.DataFrame([data])  
+                    df.to_csv(csv_path, mode='a', index=False, header=write_header)  
+                else:
+                    rows.append(data)            
 
-    df = pd.DataFrame(rows)
-    if args.csv_path:
-        csv_path = args.csv_path
-        df.to_csv(csv_path)
-    else:
+    # df = pd.DataFrame(rows)
+    # if args.csv_path:
+    #     csv_path = args.csv_path
+    #     df.to_csv(csv_path)
+    # else:
+    #     print(df.describe())
+    if not args.csv_path:
+        df = pd.DataFrame(rows)
         print(df.describe())
 
 if __name__=="__main__":
@@ -151,6 +190,8 @@ if __name__=="__main__":
     parser.add_argument('-o', "--csv_path", default=None, help='Dir to the csv that saves the results')
     parser.add_argument('-p', "--personalized_MOS", action='store_true', 
                         help='Flag to indicate if personalized MOS score is needed or regular')
+    parser.add_argument('-f', "--file_format", default="wav", choices=["wav", "mp3"], 
+                        help="Specify the file format to process (e.g., wav or mp3)")
     
     args = parser.parse_args()
 
